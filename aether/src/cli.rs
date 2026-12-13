@@ -216,6 +216,9 @@ TLS:
                            the :authority of the CONNECT request, stays
                            cloudflareaccess.com. With --ech it is the name
                            inside the encrypted ClientHello
+  --sni-check <names|auto> make one real MASQUE connection for each of these server
+                           names (auto: the pool of --masque-sni auto), print how
+                           long each took, and exit
   --tls-verify             hold the certificate of the MASQUE gateway to the
                            pins aether carries, and check the WARP API's and
                            the DoH lookup's against the system's roots (on by
@@ -539,6 +542,7 @@ Environment variables:
   AETHER_MASQUE_H2_FRAGMENT_SIZE   --fragment-size
   AETHER_MASQUE_H2_FRAGMENT_DELAY  --fragment-delay
   AETHER_MASQUE_SNI                --masque-sni
+  AETHER_SNI_CHECK                 --sni-check
   AETHER_TLS_VERIFY                --tls-verify (on by default with --team)
   AETHER_INSECURE                  1 for --insecure
   AETHER_ECH                       --ech
@@ -749,6 +753,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
             "--masque-sni" => set("AETHER_MASQUE_SNI", next_value!()),
+            "--sni-check" => set("AETHER_SNI_CHECK", next_value!()),
             "--ech" => set("AETHER_ECH", next_value!()),
             "--ech-dns" => set("AETHER_ECH_DNS", next_value!()),
             "--ech-domain" => set("AETHER_ECH_DOMAIN", next_value!()),

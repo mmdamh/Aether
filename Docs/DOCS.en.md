@@ -425,6 +425,14 @@ filtering and logging apply. It is off by default because it adds a hop inside
 the tunnel and records your browsing. If the proxy stops answering, Aether falls
 back to direct tunnel egress rather than breaking every connection.
 
+## Checking the MASQUE server names
+
+`--sni-check auto` (or a comma list of names) makes one real MASQUE connection for each name,
+over the carrier, opener, noize profile, ECH and certificate settings of the run, prints
+`[sni-check] ok <name> <ms>` or `[sni-check] fail <name>` for each, and exits. It needs the
+identity of a normal run. The gateways tried are `AETHER_PEER` alone when set, otherwise those
+of the last connection and then a few of WARP's.
+
 ## Routing rules
 
 Two lists decide what a destination is allowed to do. `--route-block` refuses the
