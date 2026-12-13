@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -180,6 +180,11 @@ pub(crate) fn takes(peer: &SocketAddr) -> bool {
 pub(crate) fn startup_budget(default: Duration) -> Duration {
     let helper = match via() {
         Some(Via::Region(_)) => crate::psiphon::ready_timeout(),
+        Some(Via::Nat64(prefixes))
+            if psiphon_can_stand_in(&prefixes) && crate::psiphon::binary().is_some() =>
+        {
+            crate::psiphon::ready_timeout()
+        }
         Some(Via::Proxy(_) | Via::Nat64(_)) => Duration::ZERO,
         None => return default,
     };
@@ -288,10 +293,37 @@ impl Drop for Session {
 static FAILURES: AtomicU32 = AtomicU32::new(0);
 static BEFORE_THE_MOVE: AtomicU32 = AtomicU32::new(0);
 static LAST_BOOTSTRAP: Mutex<Option<SocketAddr>> = Mutex::new(None);
+static NAT64_GIVEN_UP: AtomicBool = AtomicBool::new(false);
+
+/// Germany has two public NAT64s and no more. Once both came to nothing, psiphon
+/// there carries the handshake, so the exit that was asked for is still the one
+/// given.
+fn psiphon_can_stand_in(prefixes: &[crate::nat64::Prefix]) -> bool {
+    !prefixes.is_empty() && prefixes.iter().all(|prefix| prefix.country() == Some("DE"))
+}
+
+fn stand_in(via: Via, failures: u32, has_psiphon: bool) -> Via {
+    let Via::Nat64(prefixes) = &via else {
+        return via;
+    };
+    if !has_psiphon || !psiphon_can_stand_in(prefixes) {
+        return via;
+    }
+    if failures < 2 && !NAT64_GIVEN_UP.load(Ordering::Relaxed) {
+        return via;
+    }
+    if !NAT64_GIVEN_UP.swap(true, Ordering::Relaxed) {
+        log::warn!(
+            "[-] [handoff] neither German NAT64 carried the handshake; psiphon in DE takes it from here"
+        );
+    }
+    Via::Region("DE".to_string())
+}
 
 pub(crate) fn forget() {
     FAILURES.store(0, Ordering::Relaxed);
     BEFORE_THE_MOVE.store(0, Ordering::Relaxed);
+    NAT64_GIVEN_UP.store(false, Ordering::Relaxed);
     *LAST_BOOTSTRAP.lock() = None;
 }
 
@@ -686,7 +718,10 @@ async fn answering(
         .zip(answers)
         .filter_map(|(prefix, answered)| {
             if !answered {
-                log::info!("[-] [handoff] the NAT64 {prefix} does not answer, leaving it out");
+                log::info!(
+                    "[-] [handoff] the NAT64 {} does not answer, leaving it out",
+                    crate::nat64::name_of(prefix.embed(Ipv4Addr::UNSPECIFIED))
+                );
             }
             answered.then_some(prefix)
         })
@@ -784,6 +819,12 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2>
         };
         let failed = match tokio::time::timeout(H2_STARTUP_TIMEOUT, ready_rx).await {
             Ok(Ok(())) => {
+                if let (Via::Nat64(_), IpAddr::V6(through)) = (via, h2_peer.ip()) {
+                    log::info!(
+                        "[+] [handoff] the bootstrap goes through the NAT64 {}",
+                        crate::nat64::name_of(through)
+                    );
+                }
                 *LAST_BOOTSTRAP.lock() = Some(h2_peer);
                 bootstrap._carrier = route.carrier.take();
                 return Ok(bootstrap);
@@ -797,6 +838,12 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2>
             }
             Err(_) => "timed out".to_string(),
         };
+        if let (Via::Nat64(_), IpAddr::V6(through)) = (via, h2_peer.ip()) {
+            log::info!(
+                "[-] [handoff] the NAT64 {} carried no bootstrap: it {failed}",
+                crate::nat64::name_of(through)
+            );
+        }
         last_err = AetherError::Masque(format!(
             "handoff: the bootstrap tunnel to {h2_peer} {failed}"
         ));
@@ -986,6 +1033,11 @@ pub(crate) async fn run(
         ));
     }
     wait_before_retry(&via).await;
+    let via = stand_in(
+        via,
+        FAILURES.load(Ordering::Relaxed),
+        crate::psiphon::binary().is_some(),
+    );
     let mut migrated = false;
     let outcome = match open_bootstrap_h2(&cfg, &via).await {
         Ok(h2) => {
@@ -1572,10 +1624,12 @@ mod nat64_route_tests {
 
     #[test]
     fn nat64_is_a_way_of_its_own() {
-        assert_eq!(nat64("nat64").len(), 5);
+        assert_eq!(nat64("nat64").len(), 6);
         assert_eq!(nat64("NAT64:auto"), nat64("nat64"));
         assert_eq!(nat64("nat64:de").len(), 2);
         assert_eq!(nat64("nat64:NL,GB").len(), 2);
+        assert_eq!(nat64("nat64:fi").len(), 2);
+        assert_eq!(nat64("nat64:US,SI").len(), 4);
         assert_eq!(nat64("nat64:2a00:1098:2b::1:0:0/96").len(), 1);
         assert!(matches!(parse("nat64:FR"), Err(HandoffError::BadNat64(_))));
         assert!(matches!(parse("nat64:x"), Err(HandoffError::BadNat64(_))));
@@ -1584,6 +1638,38 @@ mod nat64_route_tests {
             Ok(Some(Via::Proxy(_)))
         ));
         assert!(matches!(parse("de"), Ok(Some(Via::Region(code))) if code == "DE"));
+    }
+
+    #[test]
+    fn psiphon_stands_in_for_germany_only_after_both_nat64s_failed() {
+        let german = || Via::Nat64(nat64("nat64:DE"));
+        forget();
+        assert!(matches!(stand_in(german(), 1, true), Via::Nat64(_)));
+        assert!(matches!(stand_in(german(), 2, false), Via::Nat64(_)));
+        assert!(matches!(
+            stand_in(Via::Nat64(nat64("nat64")), 9, true),
+            Via::Nat64(_)
+        ));
+        assert!(matches!(
+            stand_in(Via::Nat64(nat64("nat64:NL")), 9, true),
+            Via::Nat64(_)
+        ));
+        assert!(matches!(stand_in(german(), 2, true), Via::Region(code) if code == "DE"));
+        assert!(matches!(stand_in(german(), 0, true), Via::Region(_)));
+        forget();
+        assert!(matches!(stand_in(german(), 0, true), Via::Nat64(_)));
+    }
+
+    #[test]
+    fn a_nat64_is_named_without_its_address() {
+        let names: Vec<String> = nat64("nat64:DE,FI")
+            .iter()
+            .map(|p| crate::nat64::name_of(p.embed(Ipv4Addr::new(1, 1, 1, 1))))
+            .collect();
+        assert_eq!(
+            names,
+            ["DE level66", "DE nat64.net", "FI nat64.net", "FI trex"]
+        );
     }
 
     #[test]

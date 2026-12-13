@@ -146,10 +146,20 @@ pub fn prefixes(setting: &Setting, policy: Option<&Policy>, seed: &str) -> Vec<P
     order(setting, policy, spread(seed), last_good())
 }
 
-/// The NAT64s a handshake can leave through, the German ones first: the node
-/// the handshake reaches has to be the one this line reaches, and the lines this
-/// matters for mostly land in Frankfurt.
-const FOR_HANDSHAKE: [Prefix; 5] = [
+/// The NAT64s a handshake can leave through. `auto` takes them in this order: the
+/// Dutch, Finnish and British ones first as they are the ones seen to carry a
+/// handshake, the German ones after them.
+const FOR_HANDSHAKE: [Prefix; 10] = [
+    Prefix::public("NL", Ipv6Addr::new(0x2a00, 0x1098, 0x2b, 0, 0, 1, 0, 0)),
+    Prefix::public(
+        "FI",
+        Ipv6Addr::new(0x2a01, 0x4f9, 0xc010, 0x3f02, 0x64, 0, 0, 0),
+    ),
+    Prefix::public(
+        "FI",
+        Ipv6Addr::new(0x2001, 0x67c, 0x2b0, 0xdb32, 0, 1, 0, 0),
+    ),
+    Prefix::public("GB", Ipv6Addr::new(0x2a00, 0x1098, 0x2c, 0, 0, 5, 0, 0)),
     Prefix::public(
         "DE",
         Ipv6Addr::new(0x2001, 0x67c, 0x2960, 0x6464, 0, 0, 0, 0),
@@ -158,20 +168,56 @@ const FOR_HANDSHAKE: [Prefix; 5] = [
         "DE",
         Ipv6Addr::new(0x2a01, 0x4f8, 0xc2c, 0x123f, 0x64, 0, 0, 0),
     ),
-    Prefix::public("NL", Ipv6Addr::new(0x2a00, 0x1098, 0x2b, 0, 0, 1, 0, 0)),
+    // Far from the lines this is for, or a test lab: only when asked for by name.
+    Prefix::public("US", Ipv6Addr::new(0x2602, 0xfc59, 0x11, 0x64, 0, 0, 0, 0)),
+    Prefix::public("US", Ipv6Addr::new(0x2602, 0xfc59, 0xb0, 0x64, 0, 0, 0, 0)),
     Prefix::public(
-        "FI",
-        Ipv6Addr::new(0x2a01, 0x4f9, 0xc010, 0x3f02, 0x64, 0, 0, 0),
+        "SI",
+        Ipv6Addr::new(0x2001, 0x67c, 0x27e4, 0x1064, 0, 0, 0, 0),
     ),
-    Prefix::public("GB", Ipv6Addr::new(0x2a00, 0x1098, 0x2c, 0, 0, 5, 0, 0)),
+    Prefix::public(
+        "SI",
+        Ipv6Addr::new(0x2001, 0x67c, 0x27e4, 0x642, 0, 0, 0, 0),
+    ),
 ];
+
+const NOT_IN_AUTO: [&str; 2] = ["US", "SI"];
+
+/// Which NAT64 an address was reached through, in words a log can keep: the
+/// addresses themselves are often blanked out of one.
+pub(crate) fn name_of(address: Ipv6Addr) -> String {
+    let net = Ipv6Addr::from(u128::from(address) & !0xffff_ffff);
+    let parts = net.segments();
+    let run_by = match (parts[0], parts[1], parts[2]) {
+        (0x2001, 0x67c, 0x2960) => "level66",
+        (0x2001, 0x67c, 0x2b0) => "trex",
+        (0x2001, 0x67c, 0x27e4) => "go6lab",
+        (0x2602, 0xfc59, _) => "ztvi",
+        (0x2a00, 0x1098, _) | (0x2a01, 0x4f8, _) | (0x2a01, 0x4f9, _) => "nat64.net",
+        _ => "given",
+    };
+    let country = FOR_HANDSHAKE
+        .iter()
+        .find(|prefix| prefix.net == net)
+        .and_then(|prefix| prefix.country)
+        .unwrap_or("??");
+    format!("{country} {run_by}")
+}
 
 /// The NAT64s `--handshake-via nat64:<spec>` names: nothing or `auto` for all of
 /// [`FOR_HANDSHAKE`], or countries and `/96` prefixes separated by commas.
 pub(crate) fn for_handshake(spec: &str) -> Result<Vec<Prefix>> {
     let spec = spec.trim();
     if spec.is_empty() || spec.eq_ignore_ascii_case("auto") {
-        return Ok(FOR_HANDSHAKE.to_vec());
+        return Ok(FOR_HANDSHAKE
+            .iter()
+            .copied()
+            .filter(|prefix| {
+                !prefix
+                    .country
+                    .is_some_and(|code| NOT_IN_AUTO.contains(&code))
+            })
+            .collect());
     }
     let mut picked: Vec<Prefix> = Vec::new();
     for item in spec.split(',').map(str::trim) {

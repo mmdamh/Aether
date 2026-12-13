@@ -147,8 +147,11 @@ aether --h3 --handshake-via socks5://127.0.0.1:1080
 
 `nat64` needs no helper at all. The handshake tunnel is dialled over IPv6 through
 a public NAT64, which runs inside a short-lived tunnel from this line, so it works
-on a line without IPv6. `nat64` alone tries the German ones first, then the
-Netherlands, Finland and Britain; `nat64:NL,GB` or a `/96` prefix narrows it. The
+on a line without IPv6. `nat64` alone tries the Netherlands, Finland and Britain
+first, then Germany; `nat64:NL,GB` or a `/96` prefix narrows it. `nat64:US` and
+`nat64:SI` are only used when named. Germany has two public NAT64s: when both came
+to nothing with `nat64:DE` and a psiphon binary is there, psiphon in DE carries
+the handshake instead. The
 node rule below still holds: a NAT64 whose node differs from the one this line
 reaches brings the handshake up and then fails to move, and the next try starts
 with another NAT64. These are free services run by volunteers, and only the few
