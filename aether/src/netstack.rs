@@ -806,6 +806,12 @@ fn service_tcp(s: &mut NetStack) -> bool {
             continue;
         }
 
+        // Nearly every connection has nothing to do on a given turn, and a phone keeps many
+        // open: one look settles it.
+        if is_quiet(s, id, handle) {
+            continue;
+        }
+
         let state = s.sockets.get_mut::<tcp::Socket>(handle).state();
         let data_in_tx = s.data_in_tx.clone();
 
@@ -945,6 +951,23 @@ fn service_tcp(s: &mut NetStack) -> bool {
     }
 
     backpressured
+}
+
+/// An open connection with nothing waiting in either direction and nobody gone.
+fn is_quiet(s: &mut NetStack, id: usize, handle: SocketHandle) -> bool {
+    let Some(st) = s.tcp_conns.get(&id) else {
+        return false;
+    };
+    if !st.established
+        || st.half_closed
+        || st.orphaned_at.is_some()
+        || !st.pending.is_empty()
+        || st.to_app.is_closed()
+    {
+        return false;
+    }
+    let socket = s.sockets.get_mut::<tcp::Socket>(handle);
+    socket.state() == tcp::State::Established && !socket.can_recv()
 }
 
 fn service_udp(s: &mut NetStack) -> bool {

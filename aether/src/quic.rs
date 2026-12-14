@@ -426,14 +426,13 @@ pub async fn run(
                 }
             }
 
-            Some((to_local, from, mut data)) = net_rx.recv() => {
-                let mut hdr_buf = data.clone();
-                if let Ok(hdr) = quiche::Header::from_slice(&mut hdr_buf, quiche::MAX_CONN_ID_LEN) {
-                    log::trace!("recv {} bytes type={:?} version=0x{:x} from {}", data.len(), hdr.ty, hdr.version, from);
-                }
-                let info = quiche::RecvInfo { from, to: to_local };
-                if let Err(e) = conn.recv(&mut data, info) {
-                    log::trace!("recv error: {e}");
+            Some(packet) = net_rx.recv() => {
+                // Take what else has arrived too, so that one turn of the loop serves a
+                // whole burst.
+                receive(&mut conn, packet);
+                for _ in 1..RECEIVE_BATCH {
+                    let Ok(packet) = net_rx.try_recv() else { break };
+                    receive(&mut conn, packet);
                 }
             }
 
@@ -602,6 +601,28 @@ pub async fn run(
             }
             return Ok(());
         }
+    }
+}
+
+/// Packets taken in before the loop answers: enough for a burst, few enough that
+/// acknowledgements and timers are not held back.
+const RECEIVE_BATCH: usize = 16;
+
+fn receive(conn: &mut quiche::Connection, (to, from, mut data): NetPacket) {
+    // Reading the header for the log costs a copy, made only when the line is wanted.
+    if log::log_enabled!(log::Level::Trace) {
+        let mut copy = data.clone();
+        if let Ok(hdr) = quiche::Header::from_slice(&mut copy, quiche::MAX_CONN_ID_LEN) {
+            log::trace!(
+                "recv {} bytes type={:?} version=0x{:x} from {from}",
+                data.len(),
+                hdr.ty,
+                hdr.version
+            );
+        }
+    }
+    if let Err(e) = conn.recv(&mut data, quiche::RecvInfo { from, to }) {
+        log::trace!("recv error: {e}");
     }
 }
 

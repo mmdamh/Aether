@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 use ipnet::IpNet;
@@ -88,6 +89,8 @@ impl Matcher {
         }
     }
 
+    /// One rule read on its own: what [`Index`] must agree with.
+    #[cfg(test)]
     fn matches(&self, host: Host<'_>, port: u16) -> bool {
         match self {
             Matcher::Ports(lo, hi) => port >= *lo && port <= *hi,
@@ -179,10 +182,119 @@ pub fn is_private(ip: IpAddr) -> bool {
     }
 }
 
+/// One list, arranged so that a decision costs the number of labels in the name and not
+/// the number of rules: the lists sent here run to hundreds of thousands of entries, and
+/// every connection and every datagram asks.
+#[derive(Debug, Default)]
+struct Index {
+    rules: usize,
+    suffix: HashSet<Box<str>>,
+    full: HashSet<Box<str>>,
+    keywords: Vec<String>,
+    regexes: Vec<Regex>,
+    // Networks as address ranges, sorted and merged, so that a lookup is a binary search.
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+    ports: Vec<(u16, u16)>,
+    private: bool,
+}
+
+impl Index {
+    fn build(matchers: impl Iterator<Item = Matcher>) -> Self {
+        let mut index = Self::default();
+        for matcher in matchers {
+            index.rules += 1;
+            match matcher {
+                Matcher::DomainSuffix(name) => {
+                    index.suffix.insert(name.into_boxed_str());
+                }
+                Matcher::DomainFull(name) => {
+                    index.full.insert(name.into_boxed_str());
+                }
+                Matcher::DomainKeyword(needle) => index.keywords.push(needle),
+                Matcher::DomainRegex(pattern) => index.regexes.push(pattern),
+                Matcher::Net(IpNet::V4(net)) => index
+                    .v4
+                    .push((net.network().into(), net.broadcast().into())),
+                Matcher::Net(IpNet::V6(net)) => index
+                    .v6
+                    .push((net.network().into(), net.broadcast().into())),
+                Matcher::Ports(lo, hi) => index.ports.push((lo, hi)),
+                Matcher::Private => index.private = true,
+            }
+        }
+        merge(&mut index.v4);
+        merge(&mut index.v6);
+        index
+    }
+
+    fn has_domain_rules(&self) -> bool {
+        !(self.suffix.is_empty()
+            && self.full.is_empty()
+            && self.keywords.is_empty()
+            && self.regexes.is_empty())
+    }
+
+    fn matches(&self, host: Host<'_>, port: u16) -> bool {
+        if self.ports.iter().any(|&(lo, hi)| port >= lo && port <= hi) {
+            return true;
+        }
+        match host {
+            Host::Ip(ip) => {
+                (self.private && is_private(ip))
+                    || match ip {
+                        IpAddr::V4(v4) => covers(&self.v4, v4.into()),
+                        IpAddr::V6(v6) => covers(&self.v6, v6.into()),
+                    }
+            }
+            Host::Domain(name) => {
+                (self.private && name.eq_ignore_ascii_case("localhost")) || self.matches_name(name)
+            }
+        }
+    }
+
+    fn matches_name(&self, name: &str) -> bool {
+        if !self.full.is_empty() && self.full.contains(name.to_ascii_lowercase().as_str()) {
+            return true;
+        }
+        if !self.suffix.is_empty() || !self.keywords.is_empty() {
+            let lower = name.to_lowercase();
+            // The name itself, then what follows each of its dots.
+            if self.suffix.contains(lower.as_str())
+                || lower
+                    .match_indices('.')
+                    .any(|(dot, _)| self.suffix.contains(&lower[dot + 1..]))
+                || self.keywords.iter().any(|needle| lower.contains(needle))
+            {
+                return true;
+            }
+        }
+        self.regexes.iter().any(|pattern| pattern.is_match(name))
+    }
+}
+
+/// Sorts the ranges and joins the ones that overlap.
+fn merge<T: Ord + Copy>(ranges: &mut Vec<(T, T)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, kept| {
+        let overlaps = next.0 <= kept.1;
+        if overlaps {
+            kept.1 = kept.1.max(next.1);
+        }
+        overlaps
+    });
+    ranges.shrink_to_fit();
+}
+
+fn covers<T: Ord + Copy>(ranges: &[(T, T)], address: T) -> bool {
+    let after = ranges.partition_point(|range| range.0 <= address);
+    after > 0 && address <= ranges[after - 1].1
+}
+
 #[derive(Debug, Default)]
 pub struct RuleSet {
-    block: Vec<Matcher>,
-    direct: Vec<Matcher>,
+    block: Index,
+    direct: Index,
 }
 
 impl RuleSet {
@@ -208,51 +320,41 @@ impl RuleSet {
 
     pub fn parse(block: &str, direct: &str) -> Self {
         let set = Self {
-            block: parse_list(block),
-            direct: parse_list(direct),
+            block: Index::build(parse_list(block)),
+            direct: Index::build(parse_list(direct)),
         };
 
         if !set.is_empty() {
             log::info!(
                 "[+] routing rules loaded: {} block, {} direct",
-                set.block.len(),
-                set.direct.len()
+                set.block.rules,
+                set.direct.rules
             );
         }
         set
     }
 
     pub fn is_empty(&self) -> bool {
-        self.block.is_empty() && self.direct.is_empty()
+        self.block.rules == 0 && self.direct.rules == 0
     }
 
     pub fn has_domain_rules(&self) -> bool {
-        self.block.iter().chain(self.direct.iter()).any(|rule| {
-            matches!(
-                rule,
-                Matcher::DomainSuffix(_)
-                    | Matcher::DomainFull(_)
-                    | Matcher::DomainKeyword(_)
-                    | Matcher::DomainRegex(_)
-            )
-        })
+        self.block.has_domain_rules() || self.direct.has_domain_rules()
     }
 
     pub fn decide(&self, host: Host<'_>, port: u16) -> Action {
-        if self.block.iter().any(|rule| rule.matches(host, port)) {
+        if self.block.matches(host, port) {
             return Action::Block;
         }
-        if self.direct.iter().any(|rule| rule.matches(host, port)) {
+        if self.direct.matches(host, port) {
             return Action::Direct;
         }
         Action::Proxy
     }
 }
 
-fn parse_list(raw: &str) -> Vec<Matcher> {
-    raw.split(['\n', ',', ';'])
-        .filter_map(Matcher::parse)
-        .collect()
+fn parse_list(raw: &str) -> impl Iterator<Item = Matcher> + '_ {
+    raw.split(['\n', ',', ';']).filter_map(Matcher::parse)
 }
 
 fn push_list(target: &mut String, extra: &str) {
@@ -323,8 +425,8 @@ mod tests {
 
     fn rules(block: &str, direct: &str) -> RuleSet {
         RuleSet {
-            block: parse_list(block),
-            direct: parse_list(direct),
+            block: Index::build(parse_list(block)),
+            direct: Index::build(parse_list(direct)),
         }
     }
 
@@ -517,5 +619,69 @@ mod tests {
     fn malformed_entries_are_dropped_without_panicking() {
         let set = rules("regexp:[unclosed, port:abc, ip:not-an-ip, geoip:cn, :", "");
         assert!(set.is_empty() || set.decide(Host::Domain("example.com"), 443) == Action::Proxy);
+    }
+
+    #[test]
+    fn the_index_answers_as_the_rules_read_one_by_one() {
+        let list = "example.com, full:only.test.org, keyword:track, regexp:^ad[0-9]+\\., \
+                    10.0.0.0/8, 10.1.0.0/16, 11.0.0.0/8, 192.0.2.7, 2001:db8::/32, \
+                    port:25, port:3000-3010, geoip:private, .Sub.Example.ORG., ir";
+        let set = rules(list, "");
+        let linear: Vec<Matcher> = parse_list(list).collect();
+        let names = [
+            "example.com",
+            "WWW.Example.Com",
+            "a.b.example.com",
+            "badexample.com",
+            "example.com.",
+            "example.co",
+            "only.test.org",
+            "ONLY.test.org",
+            "not.only.test.org",
+            "xx-TRACKer.net",
+            "ad12.host",
+            "bad12.host",
+            "sub.example.org",
+            "x.sub.example.org",
+            "example.org",
+            "localhost",
+            "Localhost",
+            "site.ir",
+            "ir",
+            "air",
+            "",
+            ".",
+        ];
+        let addresses = [
+            "9.255.255.255",
+            "10.0.0.0",
+            "10.1.200.3",
+            "10.255.255.255",
+            "11.0.0.1",
+            "12.0.0.0",
+            "192.0.2.6",
+            "192.0.2.7",
+            "192.0.2.8",
+            "127.0.0.1",
+            "8.8.8.8",
+            "2001:db8::1",
+            "2001:db9::1",
+            "::1",
+            "::ffff:10.0.0.1",
+        ];
+        let hosts = names
+            .iter()
+            .map(|name| Host::Domain(name))
+            .chain(addresses.iter().map(|a| Host::Ip(a.parse().unwrap())));
+        for host in hosts {
+            for port in [24, 25, 443, 2999, 3000, 3010, 3011] {
+                let expected = linear.iter().any(|rule| rule.matches(host, port));
+                assert_eq!(
+                    set.decide(host, port) == Action::Block,
+                    expected,
+                    "{host:?} port {port}"
+                );
+            }
+        }
     }
 }
