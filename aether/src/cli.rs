@@ -172,7 +172,15 @@ MASQUE transport:
                            Cloudflare node this line reaches (from Iran, DE
                            does). --exit-loc defaults to the region. It moves
                            the outer hop of --gool and --mim too, so their
-                           exit follows. Not with --h2 or -6
+                           exit follows. Not with --h2 or -6. With --wg
+                           only a socks5:// proxy that relays UDP will do:
+                           the WireGuard handshake leaves through it and the
+                           session then goes on from this line, which
+                           WireGuard allows; Cloudflare keeps the exit of the
+                           first handshake. The proxy and this line must
+                           reach the same Cloudflare datacenter, and nothing
+                           is probed from this line first. --wg-peer or
+                           --peer names the endpoint (default 162.159.192.1)
   --opener <what>          what goes ahead of every HTTP/3 handshake. Some
                            networks, Iran's among them, cut a UDP flow they do
                            not recognise after a dozen packets, and let one
