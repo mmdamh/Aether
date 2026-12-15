@@ -516,7 +516,7 @@ async fn run_wireguard_handed_off(
     identity: account::Identity,
     listeners: Listeners,
     candidates: Vec<(String, aethernoize::AetherNoizeConfig)>,
-    helper: crate::upstream::Upstream,
+    helper: crate::handoff::WgHelper,
 ) -> Result<()> {
     let peer = handed_off_peer()?;
     let (profile_name, profile) = candidates
@@ -549,13 +549,59 @@ async fn run_wireguard_handed_off(
     }
 }
 
+/// The first handshake, sent through what `--handshake-via` named. A SOCKS5 relay takes the
+/// handshake to Cloudflare; a NAT64 does the same from this line's own IPv6, one public NAT64 after
+/// the other until one gets an answer.
+async fn handshake_through(
+    helper: &crate::handoff::WgHelper,
+    probe: &wireguard::Probe<'_>,
+) -> Result<(std::time::Duration, wireguard::EstablishedSession)> {
+    match helper {
+        crate::handoff::WgHelper::Proxy(proxy) => {
+            crate::upstream::through(
+                proxy.clone(),
+                wireguard::verify_endpoint_keep_session(probe, wg_handoff_validate_timeout()),
+            )
+            .await
+        }
+        crate::handoff::WgHelper::Nat64(prefixes) => {
+            let std::net::IpAddr::V4(v4) = probe.peer.ip() else {
+                return Err(crate::handoff::HandoffError::Ipv6Peer(probe.peer).into());
+            };
+            let mut prefixes = prefixes.clone();
+            crate::nat64::good_first(&mut prefixes);
+            let each = wg_tunnel_validate_timeout().min(std::time::Duration::from_secs(8));
+            for prefix in &prefixes {
+                let address = prefix.embed(v4);
+                let dial = SocketAddr::new(std::net::IpAddr::V6(address), probe.peer.port());
+                let name = crate::nat64::name_of(address);
+                match wireguard::verify_endpoint_dialed(probe, each, Some(dial)).await {
+                    Ok(done) => {
+                        crate::nat64::remember(prefix);
+                        log::info!(
+                            "[+] [handoff] the WireGuard handshake went through the NAT64 {name}"
+                        );
+                        return Ok(done);
+                    }
+                    Err(e) => {
+                        log::warn!("[-] [handoff] the NAT64 {name} carried no handshake: {e}")
+                    }
+                }
+            }
+            Err(AetherError::from(TunnelError::Validation(
+                "no NAT64 carried the handshake; this needs IPv6 on this line, and a SOCKS5 helper works without it".to_string(),
+            )))
+        }
+    }
+}
+
 pub(crate) async fn run_wireguard_tunnel(
     identity: account::Identity,
     peer: SocketAddr,
     aethernoize: aethernoize::AetherNoizeConfig,
     keepalive: u16,
     listeners: &Listeners,
-    helper: Option<&crate::upstream::Upstream>,
+    helper: Option<&crate::handoff::WgHelper>,
 ) -> Result<()> {
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
@@ -572,13 +618,7 @@ pub(crate) async fn run_wireguard_tunnel(
         keepalive: Some(keepalive),
     };
     let verified = match helper {
-        Some(proxy) => {
-            crate::upstream::through(
-                proxy.clone(),
-                wireguard::verify_endpoint_keep_session(&probe, wg_handoff_validate_timeout()),
-            )
-            .await
-        }
+        Some(helper) => handshake_through(helper, &probe).await,
         None => wireguard::verify_endpoint_keep_session(&probe, wg_tunnel_validate_timeout()).await,
     };
     let (_, mut session) =

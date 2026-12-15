@@ -563,6 +563,17 @@ pub async fn verify_endpoint_keep_session(
     probe: &Probe<'_>,
     timeout: Duration,
 ) -> Result<(Duration, EstablishedSession)> {
+    verify_endpoint_dialed(probe, timeout, None).await
+}
+
+/// Like [`verify_endpoint_keep_session`], but the handshake can be sent to `dial` instead of the
+/// peer itself: a NAT64 address that embeds the peer's IPv4. The session still names the real
+/// peer, so [`EstablishedSession::move_to_direct`] sends the data to it.
+pub async fn verify_endpoint_dialed(
+    probe: &Probe<'_>,
+    timeout: Duration,
+    dial: Option<SocketAddr>,
+) -> Result<(Duration, EstablishedSession)> {
     let Probe {
         peer,
         private_key,
@@ -580,7 +591,22 @@ pub async fn verify_endpoint_keep_session(
         data_check
     );
 
-    let (sock, _, detour) = crate::upstream::bind_via_upstream(peer).await?;
+    let (sock, detour) = match dial {
+        Some(address) => {
+            let bind = if address.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            let sock = crate::egress::udp_bind(bind.parse().expect("a wildcard address"))?;
+            sock.connect(address).await?;
+            (sock, crate::upstream::DetourGuard::default())
+        }
+        None => {
+            let (sock, _, detour) = crate::upstream::bind_via_upstream(peer).await?;
+            (sock, detour)
+        }
+    };
 
     let start = Instant::now();
     let deadline = start + timeout;
@@ -1115,6 +1141,36 @@ mod tests {
         assert!(!peer.heard_from.lock().is_empty());
         drop(session);
         peer.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_handshake_can_be_dialled_elsewhere_than_the_peer_it_names() {
+        let (private_key, public) = client_keys();
+        let server = responder(public).await;
+        let profile = aethernoize::from_profile("off");
+
+        // The peer is named by its real address; the handshake goes to the NAT64-style address.
+        let named: SocketAddr = "8.8.4.4:2408".parse().unwrap();
+        let (_, session) = verify_endpoint_dialed(
+            &Probe {
+                peer: named,
+                private_key,
+                peer_public: server.public,
+                client_id: [0, 0, 0],
+                local_ipv4: "172.16.0.2".parse().unwrap(),
+                aethernoize: &profile,
+                keepalive: None,
+            },
+            Duration::from_secs(8),
+            Some(server.address),
+        )
+        .await
+        .expect("a handshake and data plane through the dialled address");
+
+        assert_eq!(session.peer, named, "the session still names the real peer");
+        assert!(!server.heard_from.lock().is_empty());
+        drop(session);
+        server.task.abort();
     }
 
     #[tokio::test]

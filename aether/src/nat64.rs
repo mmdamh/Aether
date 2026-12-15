@@ -264,6 +264,15 @@ pub fn remember(prefix: &Prefix) {
 
 static LAST_GOOD: Mutex<Option<Ipv6Addr>> = Mutex::new(None);
 
+/// Puts the NAT64 that last carried a handshake first, the rest in their order.
+pub(crate) fn good_first(prefixes: &mut [Prefix]) {
+    if let Some(good) = last_good() {
+        if let Some(at) = prefixes.iter().position(|prefix| prefix.net == good) {
+            prefixes[..=at].rotate_right(1);
+        }
+    }
+}
+
 fn last_good() -> Option<Ipv6Addr> {
     LAST_GOOD.lock().ok().and_then(|good| *good)
 }

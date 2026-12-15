@@ -111,7 +111,7 @@ pub enum HandoffError {
     NeedsHttp3,
     #[error("--handshake-via hands an HTTP/3 connection over to this line, and {0} has none; use it with --masque, --gool or --mim")]
     NoHttp3Hop(String),
-    #[error("--handshake-via with --wg sends the handshake through a socks5:// proxy that relays UDP; a region, nat64 or an http:// proxy cannot carry WireGuard's UDP")]
+    #[error("--handshake-via with --wg sends the handshake through nat64 (this line needs IPv6) or a socks5:// proxy that relays UDP; a region (psiphon) or an http:// proxy cannot carry WireGuard's UDP")]
     WireGuardNeedsSocks5,
     #[error("--handshake-via with a proxy does not combine with --upstream, which the helper would be dialled around")]
     ProxyWithUpstream,
@@ -233,18 +233,26 @@ pub(crate) fn check_setting() -> Result<()> {
     Ok(())
 }
 
-/// The helper a WireGuard hop sends its handshake through, when --handshake-via names one that
-/// can carry it: a SOCKS5 proxy with UDP ASSOCIATE. Psiphon and Tor carry TCP only, a NAT64 is
-/// not used for this one, and an HTTP proxy has no UDP.
-pub(crate) fn wireguard_helper() -> Option<Upstream> {
+/// What a WireGuard hop sends its handshake through, when --handshake-via names something that can
+/// carry it: a SOCKS5 proxy with UDP ASSOCIATE, or a public NAT64 dialled straight from this
+/// line (which needs IPv6 here). Psiphon and Tor carry TCP only and an HTTP proxy has no UDP.
+#[derive(Debug, Clone)]
+pub(crate) enum WgHelper {
+    Proxy(Upstream),
+    Nat64(Vec<crate::nat64::Prefix>),
+}
+
+pub(crate) fn wireguard_helper() -> Option<WgHelper> {
     wireguard_helper_for(via()?)
 }
 
-fn wireguard_helper_for(via: Via) -> Option<Upstream> {
+fn wireguard_helper_for(via: Via) -> Option<WgHelper> {
     match via {
         Via::Proxy(url) => Upstream::parse(&url)
             .ok()
-            .filter(|proxy| proxy.kind == crate::upstream::Kind::Socks5),
+            .filter(|proxy| proxy.kind == crate::upstream::Kind::Socks5)
+            .map(WgHelper::Proxy),
+        Via::Nat64(prefixes) if !prefixes.is_empty() => Some(WgHelper::Nat64(prefixes)),
         Via::Region(_) | Via::Nat64(_) => None,
     }
 }
@@ -1641,15 +1649,21 @@ mod nat64_route_tests {
     use super::*;
 
     #[test]
-    fn only_a_socks5_proxy_can_carry_a_wireguard_handshake() {
+    fn a_socks5_proxy_or_a_nat64_can_carry_a_wireguard_handshake() {
         let carrier = |value: &str| wireguard_helper_for(parse(value).unwrap().unwrap());
-        assert!(carrier("socks5://user:secret@127.0.0.1:1080").is_some());
+        assert!(matches!(
+            carrier("socks5://user:secret@127.0.0.1:1080"),
+            Some(WgHelper::Proxy(_))
+        ));
         assert!(
             carrier("http://127.0.0.1:8080").is_none(),
             "no UDP over CONNECT"
         );
         assert!(carrier("DE").is_none(), "psiphon carries TCP only");
-        assert!(carrier("nat64:NL").is_none());
+        match carrier("nat64:NL,GB") {
+            Some(WgHelper::Nat64(prefixes)) => assert_eq!(prefixes.len(), 2),
+            other => panic!("a NAT64 is dialled from this line: {other:?}"),
+        }
     }
 
     fn nat64(value: &str) -> Vec<crate::nat64::Prefix> {
