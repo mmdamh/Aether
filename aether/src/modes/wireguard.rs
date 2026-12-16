@@ -477,6 +477,24 @@ fn wg_handoff_validate_timeout() -> std::time::Duration {
     wg_tunnel_validate_timeout().max(std::time::Duration::from_secs(20))
 }
 
+/// How a session that began through a helper gets onto this line: `roam` (default) keeps the
+/// session and moves its data packets, so no second handshake can change the exit; `handshake`
+/// shakes hands again from here; `auto` tries `roam` first and falls back to `handshake`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandoffMove {
+    Roam,
+    Handshake,
+    Auto,
+}
+
+fn handoff_move(value: Option<&str>) -> HandoffMove {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("handshake") => HandoffMove::Handshake,
+        Some("auto") => HandoffMove::Auto,
+        _ => HandoffMove::Roam,
+    }
+}
+
 /// How long the second handshake from this line, and its first data round trips, may take.
 fn wg_handoff_move_timeout() -> std::time::Duration {
     let secs = crate::settings::var("AETHER_WG_MOVE_SECS")
@@ -625,16 +643,49 @@ pub(crate) async fn run_wireguard_tunnel(
         verified.map_err(|e| AetherError::from(TunnelError::Validation(e.to_string())))?;
     if helper.is_some() {
         log::info!(
-            "[+] [handoff] the first WireGuard handshake went through the helper (that is where the exit is read); shaking hands again from this line"
+            "[+] [handoff] the first WireGuard handshake went through the helper (that is where the exit is read)"
         );
-        let took = session
-            .move_to_direct(wg_handoff_move_timeout())
-            .await
-            .map_err(|e| {
-                AetherError::from(TunnelError::Validation(format!(
-                    "a second handshake from this line got no answer ({e}); the helper and this line probably reach different Cloudflare datacenters, so a helper in another location may work (one that reaches the same datacenter as this line)"
-                )))
-            })?;
+        let total = wg_handoff_move_timeout();
+        let how = handoff_move(crate::settings::var("AETHER_WG_MOVE").ok().as_deref());
+        let no_answer = |what: &str, e: &dyn std::fmt::Display| {
+            AetherError::from(TunnelError::Validation(format!(
+                "{what} got no answer from this line ({e}); the helper and this line probably reach different Cloudflare datacenters, so a helper in another location may work (one that reaches the same datacenter as this line)"
+            )))
+        };
+        let took = match how {
+            HandoffMove::Roam => {
+                log::info!("[*] [handoff] the same session goes on from this line (no second handshake, so the exit stays the one the first handshake got)");
+                session
+                    .roam_to_direct(total)
+                    .await
+                    .map_err(|e| no_answer("the session the helper opened", &e))?
+            }
+            HandoffMove::Handshake => {
+                log::info!("[*] [handoff] a second handshake from this line");
+                session
+                    .move_to_direct(total)
+                    .await
+                    .map_err(|e| no_answer("a second handshake", &e))?
+            }
+            HandoffMove::Auto => {
+                log::info!("[*] [handoff] the same session goes on from this line; a second handshake only if that gets no answer");
+                match session
+                    .roam_to_direct(total.min(std::time::Duration::from_secs(6)))
+                    .await
+                {
+                    Ok(took) => took,
+                    Err(e) => {
+                        log::warn!(
+                            "[-] [handoff] the session did not follow ({e}); shaking hands again from this line, and the exit may now be the one of this line"
+                        );
+                        session
+                            .move_to_direct(total)
+                            .await
+                            .map_err(|e| no_answer("a second handshake", &e))?
+                    }
+                }
+            }
+        };
         log::info!("[+] [handoff] moved to this line in {took:?}");
     }
     log::info!("[+] wireguard tunnel validated (end-to-end data confirmed); serving socks5");
@@ -745,4 +796,19 @@ pub(crate) async fn establish_wg(
     });
 
     Ok((stack, exit))
+}
+
+#[cfg(test)]
+mod handoff_move_tests {
+    use super::{handoff_move, HandoffMove};
+
+    #[test]
+    fn the_session_roams_unless_asked_otherwise() {
+        assert_eq!(handoff_move(None), HandoffMove::Roam);
+        assert_eq!(handoff_move(Some("")), HandoffMove::Roam);
+        assert_eq!(handoff_move(Some("nonsense")), HandoffMove::Roam);
+        assert_eq!(handoff_move(Some("roam")), HandoffMove::Roam);
+        assert_eq!(handoff_move(Some(" Handshake ")), HandoffMove::Handshake);
+        assert_eq!(handoff_move(Some("AUTO")), HandoffMove::Auto);
+    }
 }

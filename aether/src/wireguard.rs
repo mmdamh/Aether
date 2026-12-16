@@ -122,16 +122,55 @@ impl Rehandshake {
 
 impl EstablishedSession {
     /// Takes a session whose first handshake went out through a helper's UDP relay onto a socket
+    /// of this line **without a new handshake**: the same session goes on, and its data packets
+    /// now leave from here (WireGuard roaming; a peer follows its partner to the address of the
+    /// last packet it could authenticate).
+    ///
+    /// This is the way the exit of the first handshake can survive the move, because no second
+    /// handshake is there for the server to read an exit from. It only works when the datacenter
+    /// this line reaches is the one that holds the session. When nothing answers, the session is
+    /// left as it was, still on the helper's relay.
+    pub async fn roam_to_direct(&mut self, timeout: Duration) -> Result<Duration> {
+        let wildcard = if self.peer.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let direct = crate::egress::udp_bind(wildcard.parse().expect("a wildcard address"))?;
+        direct.connect(self.peer).await?;
+        // A new flow from this line starts the way a handshake would: with the same obfuscation
+        // packets, so a filter that lets those through does not see a bare data packet first.
+        if self.again.aethernoize.is_enabled() {
+            aethernoize::apply_obfuscation(&direct, self.peer, &self.again.aethernoize).await;
+        }
+
+        let start = Instant::now();
+        let took = {
+            let mut tunn = self.tunn.lock().await;
+            verify_dataplane(
+                &direct,
+                &mut tunn,
+                &self.client_id,
+                self.again.local_ipv4,
+                start,
+                start + timeout,
+            )
+            .await?
+        };
+
+        self.sock = Arc::new(direct);
+        self.detour = crate::upstream::DetourGuard::default();
+        Ok(took)
+    }
+
+    /// Takes a session whose first handshake went out through a helper's UDP relay onto a socket
     /// of this line, by a second handshake with the same keys sent from here.
     ///
-    /// Cloudflare reads the exit from the first handshake of a key and keeps it through the
-    /// handshakes that follow, so the exit is the helper's while the session, from now on, is this
-    /// line's own. Sending the old session's data packets from the new address and hoping the
-    /// server follows them (WireGuard roaming) did not work against Cloudflare: nothing answered.
+    /// Whether the exit of the first handshake survives that is not settled: the exit reads
+    /// `IR` after it on the logs of the first phone tests, so a second handshake seems to be read
+    /// like a new one. Prefer [`EstablishedSession::roam_to_direct`] when the exit matters.
     ///
-    /// Fails when nothing answers: the helper and this line then reach different Cloudflare
-    /// datacenters, and the second handshake is not the second one there. The session is left as
-    /// it was, still on the helper's relay.
+    /// Fails when nothing answers. The session is left as it was, still on the helper's relay.
     pub async fn move_to_direct(&mut self, timeout: Duration) -> Result<Duration> {
         let again = Probe {
             peer: self.peer,
@@ -945,6 +984,8 @@ mod tests {
         address: SocketAddr,
         public: [u8; 32],
         heard_from: Arc<StdMutex<Vec<SocketAddr>>>,
+        /// How many handshake initiations (message type 1, 148 bytes) reached the peer.
+        initiations: Arc<std::sync::atomic::AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -955,6 +996,8 @@ mod tests {
         let public = PublicKey::from(&secret).to_bytes();
         let heard_from: Arc<StdMutex<Vec<SocketAddr>>> = Arc::new(StdMutex::new(Vec::new()));
         let heard = heard_from.clone();
+        let initiations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = initiations.clone();
 
         let task = tokio::spawn(async move {
             let mut tunn = Tunn::new(secret, client_public, None, None, 1, None);
@@ -965,6 +1008,9 @@ mod tests {
                 let Ok((n, from)) = socket.recv_from(&mut buf).await else {
                     return;
                 };
+                if n == 148 && buf[0] == 1 {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 match tunn.decapsulate(None, &buf[..n], &mut out) {
                     TunnResult::WriteToNetwork(packet) => {
                         let _ = socket.send_to(packet, from).await;
@@ -992,6 +1038,7 @@ mod tests {
             address,
             public,
             heard_from,
+            initiations,
             task,
         }
     }
@@ -1000,6 +1047,78 @@ mod tests {
         let secret = StaticSecret::from([3u8; 32]);
         let public = PublicKey::from(&secret);
         ([3u8; 32], public)
+    }
+
+    #[tokio::test]
+    async fn a_session_roams_to_this_line_without_a_second_handshake() {
+        let (private_key, public) = client_keys();
+        let peer = responder(public).await;
+        let profile = aethernoize::from_profile("off");
+
+        let (_, mut session) = verify_endpoint_keep_session(
+            &Probe {
+                peer: peer.address,
+                private_key,
+                peer_public: peer.public,
+                client_id: [0, 0, 0],
+                local_ipv4: "172.16.0.2".parse().unwrap(),
+                aethernoize: &profile,
+                keepalive: None,
+            },
+            Duration::from_secs(8),
+        )
+        .await
+        .expect("the handshake and the data plane");
+        let before = session.sock.local_addr().unwrap();
+        let first = peer.initiations.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(first, 1, "one handshake opened the session");
+
+        session
+            .roam_to_direct(Duration::from_secs(8))
+            .await
+            .expect("the peer follows the session to the new address");
+        let after = session.sock.local_addr().unwrap();
+        assert_ne!(before, after, "a new socket carries the session now");
+
+        let heard = peer.heard_from.lock().clone();
+        assert!(
+            heard.iter().any(|from| from.port() == after.port()),
+            "the peer has to have heard the session from the new address"
+        );
+        assert_eq!(
+            peer.initiations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "roaming must not be read as a handshake: the exit would be read again"
+        );
+        peer.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_session_stays_on_the_helper_when_it_cannot_roam() {
+        let (private_key, public) = client_keys();
+        let peer = responder(public).await;
+        let profile = aethernoize::from_profile("off");
+
+        let (_, mut session) = verify_endpoint_keep_session(
+            &Probe {
+                peer: peer.address,
+                private_key,
+                peer_public: peer.public,
+                client_id: [0, 0, 0],
+                local_ipv4: "172.16.0.2".parse().unwrap(),
+                aethernoize: &profile,
+                keepalive: None,
+            },
+            Duration::from_secs(8),
+        )
+        .await
+        .unwrap();
+        let before = session.sock.local_addr().unwrap();
+
+        peer.task.abort();
+        let moved = session.roam_to_direct(Duration::from_secs(2)).await;
+        assert!(moved.is_err());
+        assert_eq!(session.sock.local_addr().unwrap(), before);
     }
 
     #[tokio::test]
@@ -1036,6 +1155,11 @@ mod tests {
         assert!(
             heard.iter().any(|from| from.port() == after.port()),
             "the peer has to have heard the session from the new address, after a handshake of its own"
+        );
+        assert_eq!(
+            peer.initiations.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "this way is a second handshake"
         );
         peer.task.abort();
     }

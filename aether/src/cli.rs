@@ -176,10 +176,12 @@ MASQUE transport:
                            a socks5:// proxy that relays UDP, or nat64 (this
                            line needs IPv6), carries the handshake; a region
                            (psiphon) and an http:// proxy cannot, they are
-                           TCP only. The first handshake leaves through the
-                           helper and a second one, with the same keys, from
-                           this line; Cloudflare keeps the exit of the first
-                           one. The helper and this line must reach the same
+                           TCP only. The handshake leaves through the
+                           helper, then the same session goes on from this
+                           line, with no second handshake, so the exit is the
+                           one the handshake got (AETHER_WG_MOVE=handshake
+                           shakes hands again instead, auto tries both). The
+                           helper and this line must reach the same
                            Cloudflare datacenter, and nothing is probed from
                            this line first. --wg-peer or --peer names the
                            endpoint (default 162.159.192.1)
