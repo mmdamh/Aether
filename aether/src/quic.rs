@@ -374,6 +374,7 @@ pub async fn run(
 
     flush(&mut conn, &sockets, datagram, &mut kept).await?;
 
+    let began = Instant::now();
     let mut out_buf = vec![0u8; 65535];
     let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
     keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -576,6 +577,21 @@ pub async fn run(
         }
 
         if conn.is_closed() {
+            if established_ever {
+                // A tunnel that was up and ended is worth a line whatever the log level says: the
+                // reason tells an idle timeout (a phone that slept) from the edge ending it.
+                log::warn!(
+                    "[-] [quic] the tunnel's connection ended after {:?}: {}",
+                    began.elapsed(),
+                    close_reason_text(
+                        conn.is_timed_out(),
+                        conn.peer_error()
+                            .map(|e| (e.error_code, e.reason.as_slice())),
+                        conn.local_error()
+                            .map(|e| (e.error_code, e.reason.as_slice())),
+                    )
+                );
+            }
             log_or_debug(quiet, format!("connection closed: {:?}", conn.stats()));
             if let Some(e) = conn.peer_error() {
                 log_or_debug(
@@ -630,6 +646,34 @@ pub(crate) async fn sleep_opt(timeout: Option<Duration>) {
     match timeout {
         Some(d) => tokio::time::sleep(d).await,
         None => std::future::pending::<()>().await,
+    }
+}
+
+/// Why a QUIC connection that was up has ended, in words: nothing heard from the other side for
+/// the idle time (a phone that slept), the other side closing it (with its code and reason), or
+/// this side closing it.
+pub(crate) fn close_reason_text(
+    timed_out: bool,
+    peer: Option<(u64, &[u8])>,
+    local: Option<(u64, &[u8])>,
+) -> String {
+    let say = |who: &str, (code, reason): (u64, &[u8])| {
+        let reason = String::from_utf8_lossy(reason);
+        let reason = reason.trim();
+        if reason.is_empty() {
+            format!("{who} (code 0x{code:x})")
+        } else {
+            format!("{who} (code 0x{code:x}, \"{reason}\")")
+        }
+    };
+    if timed_out {
+        "idle timeout: nothing came from the edge for too long".to_string()
+    } else if let Some(peer) = peer {
+        say("the edge closed it", peer)
+    } else if let Some(local) = local {
+        say("closed from this side", local)
+    } else {
+        "no reason given".to_string()
     }
 }
 
@@ -1239,5 +1283,33 @@ mod masque_sni_tests {
         assert_eq!(masque_sni().ok().as_deref(), Some(consts::CONNECT_SNI));
         crate::settings::set("AETHER_MASQUE_SNI", "1.1.1.1");
         assert!(masque_sni().is_err());
+    }
+}
+
+#[cfg(test)]
+mod close_reason_tests {
+    use super::close_reason_text;
+
+    #[test]
+    fn an_idle_timeout_is_named_first() {
+        let text = close_reason_text(true, Some((0, b"x")), None);
+        assert!(text.starts_with("idle timeout"), "{text}");
+    }
+
+    #[test]
+    fn the_edge_closing_it_carries_its_code_and_reason() {
+        let text = close_reason_text(false, Some((0x100, b"too long idle")), None);
+        assert_eq!(text, "the edge closed it (code 0x100, \"too long idle\")");
+        let bare = close_reason_text(false, Some((0xa, b"")), None);
+        assert_eq!(bare, "the edge closed it (code 0xa)");
+    }
+
+    #[test]
+    fn closing_from_this_side_and_no_reason() {
+        assert_eq!(
+            close_reason_text(false, None, Some((0, b"bye"))),
+            "closed from this side (code 0x0, \"bye\")"
+        );
+        assert_eq!(close_reason_text(false, None, None), "no reason given");
     }
 }
