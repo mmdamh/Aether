@@ -477,14 +477,14 @@ fn wg_handoff_validate_timeout() -> std::time::Duration {
     wg_tunnel_validate_timeout().max(std::time::Duration::from_secs(20))
 }
 
-/// How long the first data probes from this line may take to be answered after the move.
+/// How long the second handshake from this line, and its first data round trips, may take.
 fn wg_handoff_move_timeout() -> std::time::Duration {
     let secs = crate::settings::var("AETHER_WG_MOVE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
         .map(|v| v.min(120))
-        .unwrap_or(8);
+        .unwrap_or(12);
     std::time::Duration::from_secs(secs)
 }
 
@@ -625,14 +625,14 @@ pub(crate) async fn run_wireguard_tunnel(
         verified.map_err(|e| AetherError::from(TunnelError::Validation(e.to_string())))?;
     if helper.is_some() {
         log::info!(
-            "[+] [handoff] the WireGuard handshake went through the helper; moving the session to this line"
+            "[+] [handoff] the first WireGuard handshake went through the helper (that is where the exit is read); shaking hands again from this line"
         );
         let took = session
-            .move_to_direct(ipv4, wg_handoff_move_timeout())
+            .move_to_direct(wg_handoff_move_timeout())
             .await
             .map_err(|e| {
                 AetherError::from(TunnelError::Validation(format!(
-                    "the session did not move to this line ({e}); the helper and this line probably reach different Cloudflare datacenters, so another helper location may work"
+                    "a second handshake from this line got no answer ({e}); the helper and this line probably reach different Cloudflare datacenters, so a helper in another location may work (one that reaches the same datacenter as this line)"
                 )))
             })?;
         log::info!("[+] [handoff] moved to this line in {took:?}");

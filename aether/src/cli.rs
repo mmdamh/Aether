@@ -176,13 +176,13 @@ MASQUE transport:
                            a socks5:// proxy that relays UDP, or nat64 (this
                            line needs IPv6), carries the handshake; a region
                            (psiphon) and an http:// proxy cannot, they are
-                           TCP only. The session then goes on from this line,
-                           which WireGuard allows; Cloudflare keeps the exit
-                           of the first handshake. The helper and this line
-                           must reach the same Cloudflare datacenter, and
-                           nothing is probed from this line first. --wg-peer
-                           or --peer names the endpoint (default
-                           162.159.192.1)
+                           TCP only. The first handshake leaves through the
+                           helper and a second one, with the same keys, from
+                           this line; Cloudflare keeps the exit of the first
+                           one. The helper and this line must reach the same
+                           Cloudflare datacenter, and nothing is probed from
+                           this line first. --wg-peer or --peer names the
+                           endpoint (default 162.159.192.1)
   --opener <what>          what goes ahead of every HTTP/3 handshake. Some
                            networks, Iran's among them, cut a UDP flow they do
                            not recognise after a dozen packets, and let one

@@ -90,46 +90,61 @@ pub struct EstablishedSession {
     detour: crate::upstream::DetourGuard,
     peer: SocketAddr,
     client_id: [u8; 3],
+    again: Rehandshake,
+}
+
+/// What a second handshake with the same peer needs, kept for [`EstablishedSession::move_to_direct`].
+struct Rehandshake {
+    private_key: [u8; 32],
+    peer_public: [u8; 32],
+    keepalive: Option<u16>,
+    aethernoize: AetherNoizeConfig,
+    local_ipv4: Ipv4Addr,
+}
+
+impl Rehandshake {
+    fn of(
+        private_key: [u8; 32],
+        peer_public: [u8; 32],
+        keepalive: Option<u16>,
+        aethernoize: &AetherNoizeConfig,
+        local_ipv4: Ipv4Addr,
+    ) -> Self {
+        Self {
+            private_key,
+            peer_public,
+            keepalive,
+            aethernoize: aethernoize.clone(),
+            local_ipv4,
+        }
+    }
 }
 
 impl EstablishedSession {
-    /// Moves a session whose handshake went out through a helper's UDP relay onto a socket of this
-    /// line. WireGuard has no connection to carry over: the keys do not depend on the address, and
-    /// a peer follows its partner to the address of the last packet it could authenticate. So the
-    /// handshake, which is what Cloudflare reads the exit from, leaves through the helper, and the
-    /// data probes sent from here are the packets that make the server answer to this line.
+    /// Takes a session whose first handshake went out through a helper's UDP relay onto a socket
+    /// of this line, by a second handshake with the same keys sent from here.
+    ///
+    /// Cloudflare reads the exit from the first handshake of a key and keeps it through the
+    /// handshakes that follow, so the exit is the helper's while the session, from now on, is this
+    /// line's own. Sending the old session's data packets from the new address and hoping the
+    /// server follows them (WireGuard roaming) did not work against Cloudflare: nothing answered.
     ///
     /// Fails when nothing answers: the helper and this line then reach different Cloudflare
-    /// datacenters, and only the one the handshake went to knows the session. The session is left
-    /// as it was, still on the helper's relay.
-    pub async fn move_to_direct(
-        &mut self,
-        local_ipv4: Ipv4Addr,
-        timeout: Duration,
-    ) -> Result<Duration> {
-        let wildcard = if self.peer.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
+    /// datacenters, and the second handshake is not the second one there. The session is left as
+    /// it was, still on the helper's relay.
+    pub async fn move_to_direct(&mut self, timeout: Duration) -> Result<Duration> {
+        let again = Probe {
+            peer: self.peer,
+            private_key: self.again.private_key,
+            peer_public: self.again.peer_public,
+            client_id: self.client_id,
+            local_ipv4: self.again.local_ipv4,
+            aethernoize: &self.again.aethernoize,
+            keepalive: self.again.keepalive,
         };
-        let direct = crate::egress::udp_bind(wildcard.parse().expect("a wildcard address"))?;
-        direct.connect(self.peer).await?;
-
-        let start = Instant::now();
-        let took = {
-            let mut tunn = self.tunn.lock().await;
-            verify_dataplane(
-                &direct,
-                &mut tunn,
-                &self.client_id,
-                local_ipv4,
-                start,
-                start + timeout,
-            )
-            .await?
-        };
-
-        self.sock = Arc::new(direct);
+        let (took, fresh) = verify_endpoint_dialed(&again, timeout, Some(self.peer)).await?;
+        self.tunn = fresh.tunn;
+        self.sock = fresh.sock;
         self.detour = crate::upstream::DetourGuard::default();
         Ok(took)
     }
@@ -682,15 +697,17 @@ pub async fn verify_endpoint_dialed(
                                 detour,
                                 peer,
                                 client_id,
+                                again: Rehandshake::of(private_key, peer_public, keepalive, aethernoize, local_ipv4),
                             }));
                         }
                         return Ok((elapsed, EstablishedSession {
-                            tunn: Arc::new(Mutex::new(Box::new(tunn))),
-                            sock: Arc::new(sock),
-                            detour,
-                            peer,
-                            client_id,
-                        }));
+                                tunn: Arc::new(Mutex::new(Box::new(tunn))),
+                                sock: Arc::new(sock),
+                                detour,
+                                peer,
+                                client_id,
+                                again: Rehandshake::of(private_key, peer_public, keepalive, aethernoize, local_ipv4),
+                            }));
                     }
                     TunnResult::WriteToNetwork(pkt) => {
                         let mut pkt_vec = pkt.to_vec();
@@ -707,15 +724,17 @@ pub async fn verify_endpoint_dialed(
                                 detour,
                                 peer,
                                 client_id,
+                                again: Rehandshake::of(private_key, peer_public, keepalive, aethernoize, local_ipv4),
                             }));
                         }
                         return Ok((elapsed, EstablishedSession {
-                            tunn: Arc::new(Mutex::new(Box::new(tunn))),
-                            sock: Arc::new(sock),
-                            detour,
-                            peer,
-                            client_id,
-                        }));
+                                tunn: Arc::new(Mutex::new(Box::new(tunn))),
+                                sock: Arc::new(sock),
+                                detour,
+                                peer,
+                                client_id,
+                                again: Rehandshake::of(private_key, peer_public, keepalive, aethernoize, local_ipv4),
+                            }));
                     }
                     TunnResult::Err(e) => {
                         log::trace!("[wg] decap error: {:?}", e);
@@ -984,7 +1003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_moves_to_this_line_and_the_peer_follows() {
+    async fn a_session_moves_to_this_line_by_a_second_handshake() {
         let (private_key, public) = client_keys();
         let peer = responder(public).await;
         let profile = aethernoize::from_profile("off");
@@ -1006,9 +1025,9 @@ mod tests {
         let before = session.sock.local_addr().unwrap();
 
         session
-            .move_to_direct("172.16.0.2".parse().unwrap(), Duration::from_secs(8))
+            .move_to_direct(Duration::from_secs(8))
             .await
-            .expect("the peer answers a packet from the new address");
+            .expect("the peer answers a second handshake from the new address");
         let after = session.sock.local_addr().unwrap();
         assert_ne!(before, after, "a new socket carries the session now");
 
@@ -1016,7 +1035,7 @@ mod tests {
         assert!(heard.iter().any(|from| from.port() == before.port()));
         assert!(
             heard.iter().any(|from| from.port() == after.port()),
-            "the peer has to have heard the session from the new address"
+            "the peer has to have heard the session from the new address, after a handshake of its own"
         );
         peer.task.abort();
     }
@@ -1045,9 +1064,7 @@ mod tests {
 
         // The datacenter this line reaches does not know the session: nothing answers.
         peer.task.abort();
-        let moved = session
-            .move_to_direct("172.16.0.2".parse().unwrap(), Duration::from_secs(2))
-            .await;
+        let moved = session.move_to_direct(Duration::from_secs(2)).await;
         assert!(moved.is_err());
         assert_eq!(session.sock.local_addr().unwrap(), before);
     }
