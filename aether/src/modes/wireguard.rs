@@ -202,10 +202,6 @@ pub(crate) async fn run_wireguard(
 ) -> Result<()> {
     let candidates = wg_profile_candidates();
 
-    if let Some(helper) = crate::handoff::wireguard_helper() {
-        return run_wireguard_handed_off(identity, listeners, candidates, helper).await;
-    }
-
     let forced = pinned_peer();
 
     let private_key = identity.private_key_bytes()?;
@@ -449,7 +445,6 @@ pub(crate) async fn run_wireguard(
             profile,
             wg_keepalive_secs(),
             &listeners,
-            None,
         )
         .await
         {
@@ -472,222 +467,32 @@ fn wg_tunnel_validate_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-/// The handshake goes through a helper that has to dial Cloudflare first, so it gets longer.
-fn wg_handoff_validate_timeout() -> std::time::Duration {
-    wg_tunnel_validate_timeout().max(std::time::Duration::from_secs(20))
-}
-
-/// How a session that began through a helper gets onto this line: `roam` (default) keeps the
-/// session and moves its data packets, so no second handshake can change the exit; `handshake`
-/// shakes hands again from here; `auto` tries `roam` first and falls back to `handshake`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HandoffMove {
-    Roam,
-    Handshake,
-    Auto,
-}
-
-fn handoff_move(value: Option<&str>) -> HandoffMove {
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("handshake") => HandoffMove::Handshake,
-        Some("auto") => HandoffMove::Auto,
-        _ => HandoffMove::Roam,
-    }
-}
-
-/// How long the second handshake from this line, and its first data round trips, may take.
-fn wg_handoff_move_timeout() -> std::time::Duration {
-    let secs = crate::settings::var("AETHER_WG_MOVE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .map(|v| v.min(120))
-        .unwrap_or(12);
-    std::time::Duration::from_secs(secs)
-}
-
-/// The endpoint a handed-off tunnel dials: the one named, the one the organization assigned, or the
-/// first consumer WireGuard address. The same address is dialled from the helper and from this
-/// line, so both reach the datacenter their own route leads to. None of them is probed from here
-/// first: Cloudflare takes the exit of a WireGuard key from the first handshake it sees, and a
-/// probe from this line would be that handshake.
-fn handed_off_peer() -> Result<SocketAddr> {
-    let peer = match pinned_peer() {
-        Some(text) => text
-            .parse::<SocketAddr>()
-            .map_err(|_| AetherError::from(TunnelError::BadPeer(text.clone())))?,
-        None => team_endpoint().unwrap_or_else(|| {
-            let seed = wireguard::wg_seeds_v4()
-                .first()
-                .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
-                .unwrap_or_else(|| std::net::IpAddr::from([162, 159, 192, 1]));
-            SocketAddr::new(seed, wireguard::WG_PORTS[0])
-        }),
-    };
-    if peer.is_ipv6() {
-        return Err(crate::handoff::HandoffError::Ipv6Peer(peer).into());
-    }
-    Ok(peer)
-}
-
-async fn run_wireguard_handed_off(
-    identity: account::Identity,
-    listeners: Listeners,
-    candidates: Vec<(String, aethernoize::AetherNoizeConfig)>,
-    helper: crate::handoff::WgHelper,
-) -> Result<()> {
-    let peer = handed_off_peer()?;
-    let (profile_name, profile) = candidates
-        .into_iter()
-        .next()
-        .ok_or_else(|| AetherError::from(TunnelError::BadPeer("no profile".to_string())))?;
-    log::info!(
-        "[*] [handoff] WireGuard handshake with {peer} through the helper, then on this line (aethernoize '{profile_name}'); no endpoint is scanned or tried from this line first"
-    );
-
-    let mut fails_in_a_row: u32 = 0;
-    loop {
-        let started = Instant::now();
-        match run_wireguard_tunnel(
-            identity.clone(),
-            peer,
-            profile.clone(),
-            wg_keepalive_secs(),
-            &listeners,
-            Some(&helper),
-        )
-        .await
-        {
-            Ok(()) => log::warn!("[-] WireGuard tunnel closed; reconnecting"),
-            Err(e) => log::warn!("[-] WireGuard tunnel ended: {e}; reconnecting"),
-        }
-        fails_in_a_row = count_tunnel_end(fails_in_a_row, started.elapsed());
-        let wait = wg_reconnect_delay() * (1 + fails_in_a_row.min(5));
-        tokio::time::sleep(wait).await;
-    }
-}
-
-/// The first handshake, sent through what `--handshake-via` named. A SOCKS5 relay takes the
-/// handshake to Cloudflare; a NAT64 does the same from this line's own IPv6, one public NAT64 after
-/// the other until one gets an answer.
-async fn handshake_through(
-    helper: &crate::handoff::WgHelper,
-    probe: &wireguard::Probe<'_>,
-) -> Result<(std::time::Duration, wireguard::EstablishedSession)> {
-    match helper {
-        crate::handoff::WgHelper::Proxy(proxy) => {
-            crate::upstream::through(
-                proxy.clone(),
-                wireguard::verify_endpoint_keep_session(probe, wg_handoff_validate_timeout()),
-            )
-            .await
-        }
-        crate::handoff::WgHelper::Nat64(prefixes) => {
-            let std::net::IpAddr::V4(v4) = probe.peer.ip() else {
-                return Err(crate::handoff::HandoffError::Ipv6Peer(probe.peer).into());
-            };
-            let mut prefixes = prefixes.clone();
-            crate::nat64::good_first(&mut prefixes);
-            let each = wg_tunnel_validate_timeout().min(std::time::Duration::from_secs(8));
-            for prefix in &prefixes {
-                let address = prefix.embed(v4);
-                let dial = SocketAddr::new(std::net::IpAddr::V6(address), probe.peer.port());
-                let name = crate::nat64::name_of(address);
-                match wireguard::verify_endpoint_dialed(probe, each, Some(dial)).await {
-                    Ok(done) => {
-                        crate::nat64::remember(prefix);
-                        log::info!(
-                            "[+] [handoff] the WireGuard handshake went through the NAT64 {name}"
-                        );
-                        return Ok(done);
-                    }
-                    Err(e) => {
-                        log::warn!("[-] [handoff] the NAT64 {name} carried no handshake: {e}")
-                    }
-                }
-            }
-            Err(AetherError::from(TunnelError::Validation(
-                "no NAT64 carried the handshake; this needs IPv6 on this line, and a SOCKS5 helper works without it".to_string(),
-            )))
-        }
-    }
-}
-
 pub(crate) async fn run_wireguard_tunnel(
     identity: account::Identity,
     peer: SocketAddr,
     aethernoize: aethernoize::AetherNoizeConfig,
     keepalive: u16,
     listeners: &Listeners,
-    helper: Option<&crate::handoff::WgHelper>,
 ) -> Result<()> {
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
     let ipv4 = identity.local_ipv4()?;
 
     log::info!("[*] validating WireGuard tunnel with {peer} (handshake + data-plane) before serving socks5...");
-    let probe = wireguard::Probe {
-        peer,
-        private_key,
-        peer_public,
-        client_id: identity.client_id,
-        local_ipv4: ipv4,
-        aethernoize: &aethernoize,
-        keepalive: Some(keepalive),
-    };
-    let verified = match helper {
-        Some(helper) => handshake_through(helper, &probe).await,
-        None => wireguard::verify_endpoint_keep_session(&probe, wg_tunnel_validate_timeout()).await,
-    };
-    let (_, mut session) =
-        verified.map_err(|e| AetherError::from(TunnelError::Validation(e.to_string())))?;
-    if helper.is_some() {
-        log::info!(
-            "[+] [handoff] the first WireGuard handshake went through the helper (that is where the exit is read)"
-        );
-        let total = wg_handoff_move_timeout();
-        let how = handoff_move(crate::settings::var("AETHER_WG_MOVE").ok().as_deref());
-        let no_answer = |what: &str, e: &dyn std::fmt::Display| {
-            AetherError::from(TunnelError::Validation(format!(
-                "{what} got no answer from this line ({e}); the helper and this line probably reach different Cloudflare datacenters, so a helper in another location may work (one that reaches the same datacenter as this line)"
-            )))
-        };
-        let took = match how {
-            HandoffMove::Roam => {
-                log::info!("[*] [handoff] the same session goes on from this line (no second handshake, so the exit stays the one the first handshake got)");
-                session
-                    .roam_to_direct(total)
-                    .await
-                    .map_err(|e| no_answer("the session the helper opened", &e))?
-            }
-            HandoffMove::Handshake => {
-                log::info!("[*] [handoff] a second handshake from this line");
-                session
-                    .move_to_direct(total)
-                    .await
-                    .map_err(|e| no_answer("a second handshake", &e))?
-            }
-            HandoffMove::Auto => {
-                log::info!("[*] [handoff] the same session goes on from this line; a second handshake only if that gets no answer");
-                match session
-                    .roam_to_direct(total.min(std::time::Duration::from_secs(6)))
-                    .await
-                {
-                    Ok(took) => took,
-                    Err(e) => {
-                        log::warn!(
-                            "[-] [handoff] the session did not follow ({e}); shaking hands again from this line, and the exit may now be the one of this line"
-                        );
-                        session
-                            .move_to_direct(total)
-                            .await
-                            .map_err(|e| no_answer("a second handshake", &e))?
-                    }
-                }
-            }
-        };
-        log::info!("[+] [handoff] moved to this line in {took:?}");
-    }
+    let (_, session) = wireguard::verify_endpoint_keep_session(
+        &wireguard::Probe {
+            peer,
+            private_key,
+            peer_public,
+            client_id: identity.client_id,
+            local_ipv4: ipv4,
+            aethernoize: &aethernoize,
+            keepalive: Some(keepalive),
+        },
+        wg_tunnel_validate_timeout(),
+    )
+    .await
+    .map_err(|e| AetherError::from(TunnelError::Validation(e.to_string())))?;
     log::info!("[+] wireguard tunnel validated (end-to-end data confirmed); serving socks5");
 
     let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
@@ -796,19 +601,4 @@ pub(crate) async fn establish_wg(
     });
 
     Ok((stack, exit))
-}
-
-#[cfg(test)]
-mod handoff_move_tests {
-    use super::{handoff_move, HandoffMove};
-
-    #[test]
-    fn the_session_roams_unless_asked_otherwise() {
-        assert_eq!(handoff_move(None), HandoffMove::Roam);
-        assert_eq!(handoff_move(Some("")), HandoffMove::Roam);
-        assert_eq!(handoff_move(Some("nonsense")), HandoffMove::Roam);
-        assert_eq!(handoff_move(Some("roam")), HandoffMove::Roam);
-        assert_eq!(handoff_move(Some(" Handshake ")), HandoffMove::Handshake);
-        assert_eq!(handoff_move(Some("AUTO")), HandoffMove::Auto);
-    }
 }

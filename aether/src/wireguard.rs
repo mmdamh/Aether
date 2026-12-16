@@ -90,103 +90,6 @@ pub struct EstablishedSession {
     detour: crate::upstream::DetourGuard,
     peer: SocketAddr,
     client_id: [u8; 3],
-    again: Rehandshake,
-}
-
-/// What a second handshake with the same peer needs, kept for [`EstablishedSession::move_to_direct`].
-struct Rehandshake {
-    private_key: [u8; 32],
-    peer_public: [u8; 32],
-    keepalive: Option<u16>,
-    aethernoize: AetherNoizeConfig,
-    local_ipv4: Ipv4Addr,
-}
-
-impl Rehandshake {
-    fn of(
-        private_key: [u8; 32],
-        peer_public: [u8; 32],
-        keepalive: Option<u16>,
-        aethernoize: &AetherNoizeConfig,
-        local_ipv4: Ipv4Addr,
-    ) -> Self {
-        Self {
-            private_key,
-            peer_public,
-            keepalive,
-            aethernoize: aethernoize.clone(),
-            local_ipv4,
-        }
-    }
-}
-
-impl EstablishedSession {
-    /// Takes a session whose first handshake went out through a helper's UDP relay onto a socket
-    /// of this line **without a new handshake**: the same session goes on, and its data packets
-    /// now leave from here (WireGuard roaming; a peer follows its partner to the address of the
-    /// last packet it could authenticate).
-    ///
-    /// This is the way the exit of the first handshake can survive the move, because no second
-    /// handshake is there for the server to read an exit from. It only works when the datacenter
-    /// this line reaches is the one that holds the session. When nothing answers, the session is
-    /// left as it was, still on the helper's relay.
-    pub async fn roam_to_direct(&mut self, timeout: Duration) -> Result<Duration> {
-        let wildcard = if self.peer.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        let direct = crate::egress::udp_bind(wildcard.parse().expect("a wildcard address"))?;
-        direct.connect(self.peer).await?;
-        // A new flow from this line starts the way a handshake would: with the same obfuscation
-        // packets, so a filter that lets those through does not see a bare data packet first.
-        if self.again.aethernoize.is_enabled() {
-            aethernoize::apply_obfuscation(&direct, self.peer, &self.again.aethernoize).await;
-        }
-
-        let start = Instant::now();
-        let took = {
-            let mut tunn = self.tunn.lock().await;
-            verify_dataplane(
-                &direct,
-                &mut tunn,
-                &self.client_id,
-                self.again.local_ipv4,
-                start,
-                start + timeout,
-            )
-            .await?
-        };
-
-        self.sock = Arc::new(direct);
-        self.detour = crate::upstream::DetourGuard::default();
-        Ok(took)
-    }
-
-    /// Takes a session whose first handshake went out through a helper's UDP relay onto a socket
-    /// of this line, by a second handshake with the same keys sent from here.
-    ///
-    /// Whether the exit of the first handshake survives that is not settled: the exit reads
-    /// `IR` after it on the logs of the first phone tests, so a second handshake seems to be read
-    /// like a new one. Prefer [`EstablishedSession::roam_to_direct`] when the exit matters.
-    ///
-    /// Fails when nothing answers. The session is left as it was, still on the helper's relay.
-    pub async fn move_to_direct(&mut self, timeout: Duration) -> Result<Duration> {
-        let again = Probe {
-            peer: self.peer,
-            private_key: self.again.private_key,
-            peer_public: self.again.peer_public,
-            client_id: self.client_id,
-            local_ipv4: self.again.local_ipv4,
-            aethernoize: &self.again.aethernoize,
-            keepalive: self.again.keepalive,
-        };
-        let (took, fresh) = verify_endpoint_dialed(&again, timeout, Some(self.peer)).await?;
-        self.tunn = fresh.tunn;
-        self.sock = fresh.sock;
-        self.detour = crate::upstream::DetourGuard::default();
-        Ok(took)
-    }
 }
 
 impl WgTunnel {
@@ -617,17 +520,6 @@ pub async fn verify_endpoint_keep_session(
     probe: &Probe<'_>,
     timeout: Duration,
 ) -> Result<(Duration, EstablishedSession)> {
-    verify_endpoint_dialed(probe, timeout, None).await
-}
-
-/// Like [`verify_endpoint_keep_session`], but the handshake can be sent to `dial` instead of the
-/// peer itself: a NAT64 address that embeds the peer's IPv4. The session still names the real
-/// peer, so [`EstablishedSession::move_to_direct`] sends the data to it.
-pub async fn verify_endpoint_dialed(
-    probe: &Probe<'_>,
-    timeout: Duration,
-    dial: Option<SocketAddr>,
-) -> Result<(Duration, EstablishedSession)> {
     let Probe {
         peer,
         private_key,
@@ -645,22 +537,7 @@ pub async fn verify_endpoint_dialed(
         data_check
     );
 
-    let (sock, detour) = match dial {
-        Some(address) => {
-            let bind = if address.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            };
-            let sock = crate::egress::udp_bind(bind.parse().expect("a wildcard address"))?;
-            sock.connect(address).await?;
-            (sock, crate::upstream::DetourGuard::default())
-        }
-        None => {
-            let (sock, _, detour) = crate::upstream::bind_via_upstream(peer).await?;
-            (sock, detour)
-        }
-    };
+    let (sock, _, detour) = crate::upstream::bind_via_upstream(peer).await?;
 
     let start = Instant::now();
     let deadline = start + timeout;
@@ -736,17 +613,15 @@ pub async fn verify_endpoint_dialed(
                                 detour,
                                 peer,
                                 client_id,
-                                again: Rehandshake::of(private_key, peer_public, keepalive, aethernoize, local_ipv4),
                             }));
                         }
                         return Ok((elapsed, EstablishedSession {
-                                tunn: Arc::new(Mutex::new(Box::new(tunn))),
-                                sock: Arc::new(sock),
-                                detour,
-                                peer,
-                                client_id,
-                                again: Rehandshake::of(private_key, peer_public, keepalive, aethernoize, local_ipv4),
-                            }));
+                            tunn: Arc::new(Mutex::new(Box::new(tunn))),
+                            sock: Arc::new(sock),
+                            detour,
+                            peer,
+                            client_id,
+                        }));
                     }
                     TunnResult::WriteToNetwork(pkt) => {
                         let mut pkt_vec = pkt.to_vec();
@@ -763,17 +638,15 @@ pub async fn verify_endpoint_dialed(
                                 detour,
                                 peer,
                                 client_id,
-                                again: Rehandshake::of(private_key, peer_public, keepalive, aethernoize, local_ipv4),
                             }));
                         }
                         return Ok((elapsed, EstablishedSession {
-                                tunn: Arc::new(Mutex::new(Box::new(tunn))),
-                                sock: Arc::new(sock),
-                                detour,
-                                peer,
-                                client_id,
-                                again: Rehandshake::of(private_key, peer_public, keepalive, aethernoize, local_ipv4),
-                            }));
+                            tunn: Arc::new(Mutex::new(Box::new(tunn))),
+                            sock: Arc::new(sock),
+                            detour,
+                            peer,
+                            client_id,
+                        }));
                     }
                     TunnResult::Err(e) => {
                         log::trace!("[wg] decap error: {:?}", e);
@@ -976,342 +849,6 @@ mod tests {
                 "{kind:?} should be fatal"
             );
         }
-    }
-
-    /// A WireGuard peer on loopback that, like the real one, answers to the address of the last
-    /// packet it could authenticate, and remembers every address it heard a data packet from.
-    struct Responder {
-        address: SocketAddr,
-        public: [u8; 32],
-        heard_from: Arc<StdMutex<Vec<SocketAddr>>>,
-        /// How many handshake initiations (message type 1, 148 bytes) reached the peer.
-        initiations: Arc<std::sync::atomic::AtomicUsize>,
-        task: tokio::task::JoinHandle<()>,
-    }
-
-    async fn responder(client_public: PublicKey) -> Responder {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = socket.local_addr().unwrap();
-        let secret = StaticSecret::from([5u8; 32]);
-        let public = PublicKey::from(&secret).to_bytes();
-        let heard_from: Arc<StdMutex<Vec<SocketAddr>>> = Arc::new(StdMutex::new(Vec::new()));
-        let heard = heard_from.clone();
-        let initiations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = initiations.clone();
-
-        let task = tokio::spawn(async move {
-            let mut tunn = Tunn::new(secret, client_public, None, None, 1, None);
-            let mut buf = vec![0u8; 2048];
-            let mut out = vec![0u8; 2048];
-            let mut reply = vec![0u8; 2048];
-            loop {
-                let Ok((n, from)) = socket.recv_from(&mut buf).await else {
-                    return;
-                };
-                if n == 148 && buf[0] == 1 {
-                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                match tunn.decapsulate(None, &buf[..n], &mut out) {
-                    TunnResult::WriteToNetwork(packet) => {
-                        let _ = socket.send_to(packet, from).await;
-                        while let TunnResult::WriteToNetwork(more) =
-                            tunn.decapsulate(None, &[], &mut out)
-                        {
-                            let _ = socket.send_to(more, from).await;
-                        }
-                    }
-                    TunnResult::WriteToTunnelV4(packet, _) => {
-                        let packet = packet.to_vec();
-                        heard.lock().push(from);
-                        if let TunnResult::WriteToNetwork(answer) =
-                            tunn.encapsulate(&packet, &mut reply)
-                        {
-                            let _ = socket.send_to(answer, from).await;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        });
-
-        Responder {
-            address,
-            public,
-            heard_from,
-            initiations,
-            task,
-        }
-    }
-
-    fn client_keys() -> ([u8; 32], PublicKey) {
-        let secret = StaticSecret::from([3u8; 32]);
-        let public = PublicKey::from(&secret);
-        ([3u8; 32], public)
-    }
-
-    #[tokio::test]
-    async fn a_session_roams_to_this_line_without_a_second_handshake() {
-        let (private_key, public) = client_keys();
-        let peer = responder(public).await;
-        let profile = aethernoize::from_profile("off");
-
-        let (_, mut session) = verify_endpoint_keep_session(
-            &Probe {
-                peer: peer.address,
-                private_key,
-                peer_public: peer.public,
-                client_id: [0, 0, 0],
-                local_ipv4: "172.16.0.2".parse().unwrap(),
-                aethernoize: &profile,
-                keepalive: None,
-            },
-            Duration::from_secs(8),
-        )
-        .await
-        .expect("the handshake and the data plane");
-        let before = session.sock.local_addr().unwrap();
-        let first = peer.initiations.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(first, 1, "one handshake opened the session");
-
-        session
-            .roam_to_direct(Duration::from_secs(8))
-            .await
-            .expect("the peer follows the session to the new address");
-        let after = session.sock.local_addr().unwrap();
-        assert_ne!(before, after, "a new socket carries the session now");
-
-        let heard = peer.heard_from.lock().clone();
-        assert!(
-            heard.iter().any(|from| from.port() == after.port()),
-            "the peer has to have heard the session from the new address"
-        );
-        assert_eq!(
-            peer.initiations.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "roaming must not be read as a handshake: the exit would be read again"
-        );
-        peer.task.abort();
-    }
-
-    #[tokio::test]
-    async fn a_session_stays_on_the_helper_when_it_cannot_roam() {
-        let (private_key, public) = client_keys();
-        let peer = responder(public).await;
-        let profile = aethernoize::from_profile("off");
-
-        let (_, mut session) = verify_endpoint_keep_session(
-            &Probe {
-                peer: peer.address,
-                private_key,
-                peer_public: peer.public,
-                client_id: [0, 0, 0],
-                local_ipv4: "172.16.0.2".parse().unwrap(),
-                aethernoize: &profile,
-                keepalive: None,
-            },
-            Duration::from_secs(8),
-        )
-        .await
-        .unwrap();
-        let before = session.sock.local_addr().unwrap();
-
-        peer.task.abort();
-        let moved = session.roam_to_direct(Duration::from_secs(2)).await;
-        assert!(moved.is_err());
-        assert_eq!(session.sock.local_addr().unwrap(), before);
-    }
-
-    #[tokio::test]
-    async fn a_session_moves_to_this_line_by_a_second_handshake() {
-        let (private_key, public) = client_keys();
-        let peer = responder(public).await;
-        let profile = aethernoize::from_profile("off");
-
-        let (_, mut session) = verify_endpoint_keep_session(
-            &Probe {
-                peer: peer.address,
-                private_key,
-                peer_public: peer.public,
-                client_id: [0, 0, 0],
-                local_ipv4: "172.16.0.2".parse().unwrap(),
-                aethernoize: &profile,
-                keepalive: None,
-            },
-            Duration::from_secs(8),
-        )
-        .await
-        .expect("the handshake and the data plane");
-        let before = session.sock.local_addr().unwrap();
-
-        session
-            .move_to_direct(Duration::from_secs(8))
-            .await
-            .expect("the peer answers a second handshake from the new address");
-        let after = session.sock.local_addr().unwrap();
-        assert_ne!(before, after, "a new socket carries the session now");
-
-        let heard = peer.heard_from.lock().clone();
-        assert!(heard.iter().any(|from| from.port() == before.port()));
-        assert!(
-            heard.iter().any(|from| from.port() == after.port()),
-            "the peer has to have heard the session from the new address, after a handshake of its own"
-        );
-        assert_eq!(
-            peer.initiations.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "this way is a second handshake"
-        );
-        peer.task.abort();
-    }
-
-    #[tokio::test]
-    async fn a_session_stays_put_when_this_line_reaches_no_peer() {
-        let (private_key, public) = client_keys();
-        let peer = responder(public).await;
-        let profile = aethernoize::from_profile("off");
-
-        let (_, mut session) = verify_endpoint_keep_session(
-            &Probe {
-                peer: peer.address,
-                private_key,
-                peer_public: peer.public,
-                client_id: [0, 0, 0],
-                local_ipv4: "172.16.0.2".parse().unwrap(),
-                aethernoize: &profile,
-                keepalive: None,
-            },
-            Duration::from_secs(8),
-        )
-        .await
-        .unwrap();
-        let before = session.sock.local_addr().unwrap();
-
-        // The datacenter this line reaches does not know the session: nothing answers.
-        peer.task.abort();
-        let moved = session.move_to_direct(Duration::from_secs(2)).await;
-        assert!(moved.is_err());
-        assert_eq!(session.sock.local_addr().unwrap(), before);
-    }
-
-    /// A SOCKS5 proxy that relays UDP to `to`, whatever the client asked for, and counts what it carried.
-    async fn socks_udp_relay(to: SocketAddr) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let carried = Arc::new(AtomicUsize::new(0));
-        let counted = carried.clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            let (mut control, _) = listener.accept().await.unwrap();
-            let mut greeting = [0u8; 3];
-            control.read_exact(&mut greeting).await.unwrap();
-            control.write_all(&[5, 0]).await.unwrap();
-            let mut request = [0u8; 10];
-            control.read_exact(&mut request).await.unwrap();
-            assert_eq!(request[1], 3, "UDP ASSOCIATE");
-
-            let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let mut answer = vec![5, 0, 0];
-            answer.extend_from_slice(&crate::upstream::encode_address(
-                relay.local_addr().unwrap(),
-            ));
-            control.write_all(&answer).await.unwrap();
-
-            let mut client: Option<SocketAddr> = None;
-            let mut stated_target: Option<SocketAddr> = None;
-            let mut buf = vec![0u8; 4096];
-            loop {
-                let Ok((n, from)) = relay.recv_from(&mut buf).await else {
-                    return;
-                };
-                if from == to {
-                    if let (Some(client), Some(target)) = (client, stated_target) {
-                        let mut framed = crate::upstream::encode_udp_header(target);
-                        framed.extend_from_slice(&buf[..n]);
-                        let _ = relay.send_to(&framed, client).await;
-                    }
-                } else if let Some((target, at)) = crate::upstream::decode_udp_header(&buf[..n]) {
-                    client = Some(from);
-                    stated_target = Some(target);
-                    counted.fetch_add(1, Ordering::Relaxed);
-                    let _ = relay.send_to(&buf[at..n], to).await;
-                }
-            }
-        });
-
-        (address, carried)
-    }
-
-    #[tokio::test]
-    async fn the_handshake_leaves_through_the_helpers_relay() {
-        use std::sync::atomic::Ordering;
-
-        let (private_key, public) = client_keys();
-        let peer = responder(public).await;
-        let (proxy, carried) = socks_udp_relay(peer.address).await;
-        let helper =
-            crate::upstream::Upstream::parse(&format!("socks5://{proxy}")).expect("a proxy");
-        let profile = aethernoize::from_profile("off");
-
-        // A public address, so the detour is taken; the relay sends it to the loopback peer.
-        let named: SocketAddr = "8.8.4.4:2408".parse().unwrap();
-        let (_, session) = crate::upstream::through(
-            helper,
-            verify_endpoint_keep_session(
-                &Probe {
-                    peer: named,
-                    private_key,
-                    peer_public: peer.public,
-                    client_id: [0, 0, 0],
-                    local_ipv4: "172.16.0.2".parse().unwrap(),
-                    aethernoize: &profile,
-                    keepalive: None,
-                },
-                Duration::from_secs(8),
-            ),
-        )
-        .await
-        .expect("a handshake and data plane through the relay");
-
-        assert!(
-            carried.load(Ordering::Relaxed) >= 3,
-            "the handshake and the probes all went through the relay"
-        );
-        assert!(!peer.heard_from.lock().is_empty());
-        drop(session);
-        peer.task.abort();
-    }
-
-    #[tokio::test]
-    async fn a_handshake_can_be_dialled_elsewhere_than_the_peer_it_names() {
-        let (private_key, public) = client_keys();
-        let server = responder(public).await;
-        let profile = aethernoize::from_profile("off");
-
-        // The peer is named by its real address; the handshake goes to the NAT64-style address.
-        let named: SocketAddr = "8.8.4.4:2408".parse().unwrap();
-        let (_, session) = verify_endpoint_dialed(
-            &Probe {
-                peer: named,
-                private_key,
-                peer_public: server.public,
-                client_id: [0, 0, 0],
-                local_ipv4: "172.16.0.2".parse().unwrap(),
-                aethernoize: &profile,
-                keepalive: None,
-            },
-            Duration::from_secs(8),
-            Some(server.address),
-        )
-        .await
-        .expect("a handshake and data plane through the dialled address");
-
-        assert_eq!(session.peer, named, "the session still names the real peer");
-        assert!(!server.heard_from.lock().is_empty());
-        drop(session);
-        server.task.abort();
     }
 
     #[tokio::test]

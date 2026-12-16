@@ -593,7 +593,6 @@ pub async fn connect(
                         spec.aethernoize.clone(),
                         spec.keepalive,
                         &listeners,
-                        None,
                     )
                     .await
                 }
