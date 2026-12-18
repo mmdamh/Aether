@@ -53,7 +53,22 @@ const MAX_INGEST_PER_TICK: usize = 512;
 const MAX_RECV_CHUNKS: usize = 128;
 const BACKPRESSURE_RETRY: std::time::Duration = std::time::Duration::from_millis(2);
 const DROP_REPORT_STEP: usize = 512;
-const MAX_IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+const DEFAULT_IDLE_TICK_MS: u64 = 250;
+
+/// The longest the netstack sleeps while connections are open but quiet.
+/// `AETHER_NETSTACK_IDLE_TICK_MS` (50..=2000) lets a battery saver stretch it;
+/// every real event (inbound packet, command, data) still wakes the loop at once.
+fn max_idle_tick() -> std::time::Duration {
+    std::time::Duration::from_millis(idle_tick_ms_of(
+        crate::settings::var("AETHER_NETSTACK_IDLE_TICK_MS").ok().as_deref(),
+    ))
+}
+
+fn idle_tick_ms_of(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_IDLE_TICK_MS, |v| v.clamp(50, 2000))
+}
 
 const ORPHAN_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -564,6 +579,7 @@ async fn run(
     let mut deferred: VecDeque<DataIn> = VecDeque::new();
     let mut tx_dropped: usize = 0;
     let mut next_drop_report: usize = DROP_REPORT_STEP;
+    let idle_tick = max_idle_tick();
 
     loop {
         let now = Instant::now();
@@ -604,7 +620,7 @@ async fn run(
             if s.tcp_conns.is_empty() && s.udp_conns.is_empty() {
                 polled
             } else {
-                Some(polled.map_or(MAX_IDLE_TICK, |d| d.min(MAX_IDLE_TICK)))
+                Some(polled.map_or(idle_tick, |d| d.min(idle_tick)))
             }
         };
 
@@ -1436,5 +1452,19 @@ mod tests {
             "everything past the channel capacity is dropped"
         );
         assert_eq!(outbound_rx.len(), 2, "the channel keeps what fits");
+    }
+}
+
+#[cfg(test)]
+mod idle_tick_tests {
+    use super::idle_tick_ms_of;
+
+    #[test]
+    fn the_idle_tick_is_250_ms_unless_told_and_stays_in_range() {
+        assert_eq!(idle_tick_ms_of(None), 250);
+        assert_eq!(idle_tick_ms_of(Some("x")), 250);
+        assert_eq!(idle_tick_ms_of(Some("1000")), 1000);
+        assert_eq!(idle_tick_ms_of(Some("1")), 50);
+        assert_eq!(idle_tick_ms_of(Some("99999")), 2000);
     }
 }

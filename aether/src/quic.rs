@@ -47,10 +47,40 @@ pub(crate) async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
     let buf_size = crate::sysprofile::udp_socket_buf_bytes();
     let _ = sock.set_recv_buffer_size(buf_size);
     let _ = sock.set_send_buffer_size(buf_size);
+    log_socket_buffers_once(&sock, buf_size);
     crate::egress::apply(socket2::SockRef::from(&sock)).map_err(AetherError::Io)?;
 
     sock.bind(&bind_addr.into()).map_err(AetherError::Io)?;
     UdpSocket::from_std(sock.into()).map_err(AetherError::Io)
+}
+
+/// The kernel may grant less than was asked for (it clamps to rmem_max/wmem_max
+/// and doubles the value it keeps). Say once what the socket really got, so a
+/// slow tunnel can be told apart from a starved socket.
+fn log_socket_buffers_once(sock: &socket2::Socket, asked: usize) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let got_recv = sock.recv_buffer_size().ok();
+        let got_send = sock.send_buffer_size().ok();
+        log::info!(
+            "udp socket buffers: asked {asked} B, got recv {} B, send {} B",
+            got_recv.map_or_else(|| "?".to_string(), |v| v.to_string()),
+            got_send.map_or_else(|| "?".to_string(), |v| v.to_string()),
+        );
+    });
+}
+
+/// Seconds between the keepalive pings of an HTTP/3 tunnel. 20 s unless
+/// `AETHER_MASQUE_H3_KEEPALIVE_SECS` says otherwise (5..=120): a longer period
+/// wakes the radio less often on a phone with the screen off.
+pub(crate) fn h3_keepalive_secs() -> u64 {
+    keepalive_secs_of(crate::settings::var("AETHER_MASQUE_H3_KEEPALIVE_SECS").ok().as_deref())
+}
+
+fn keepalive_secs_of(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(20, |v| v.clamp(5, 120))
 }
 
 #[derive(Debug, Clone)]
@@ -376,7 +406,7 @@ pub async fn run(
 
     let began = Instant::now();
     let mut out_buf = vec![0u8; 65535];
-    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
+    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(h3_keepalive_secs()));
     keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut probe_interval = tokio::time::interval(Duration::from_millis(700));
@@ -1311,5 +1341,20 @@ mod close_reason_tests {
             "closed from this side (code 0x0, \"bye\")"
         );
         assert_eq!(close_reason_text(false, None, None), "no reason given");
+    }
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use super::keepalive_secs_of;
+
+    #[test]
+    fn the_keepalive_is_twenty_seconds_unless_told_and_stays_in_range() {
+        assert_eq!(keepalive_secs_of(None), 20);
+        assert_eq!(keepalive_secs_of(Some("nonsense")), 20);
+        assert_eq!(keepalive_secs_of(Some("30")), 30);
+        assert_eq!(keepalive_secs_of(Some(" 45 ")), 45);
+        assert_eq!(keepalive_secs_of(Some("1")), 5);
+        assert_eq!(keepalive_secs_of(Some("9999")), 120);
     }
 }
